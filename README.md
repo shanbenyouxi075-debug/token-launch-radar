@@ -22,7 +22,9 @@ implied = TVL × category multiple × growth multiplier × maturity multiplier
   no comps takes the global median.
 - **Growth multiplier** — `1 + clamp(change_7d, −50, +100) / 250`.
 - **Maturity multiplier** — `0.72 + 0.28 × min(age_days, 1825) / 1825`, age counted from the
-  snapshot's own `as_of` date; a protocol with no recorded start date takes 0.86.
+  snapshot's own `as_of` date; a protocol with no recorded start date takes the multiplier at
+  the median known age of the board's dated protocols, so an unknown age is priced as typical,
+  never as better than a dated young protocol.
 
 Every board row carries its own breakdown, so any figure on the page can be checked by hand.
 

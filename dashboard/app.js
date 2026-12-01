@@ -8,6 +8,13 @@ const R = window.RADAR;
 const app = document.getElementById('app');
 const bySlug = new Map(R.rows.map((r) => [r.slug, r]));
 
+/* The nav carries the counts, so every view — and every screenshot — shows the split at a glance. */
+const NAV_LABELS = { board: `Unissued (${R.board_size})`, live: `Issued (${R.live_size})`, method: 'Methodology' };
+for (const a of document.querySelectorAll('[data-nav]')) {
+  const label = NAV_LABELS[a.getAttribute('data-nav')];
+  if (label !== undefined) a.textContent = label;
+}
+
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
@@ -85,10 +92,10 @@ function renderBoard() {
   const top = R.rows[0];
   app.innerHTML = `
     <h1>Every protocol that <span class="accent">records no token yet</span>, ranked by what its launch could be worth</h1>
-    <p class="lede">One sealed DefiLlama snapshot (as of ${esc(R.as_of)}) holds ${R.population_size} protocols at $5M of TVL or more.
+    <p class="lede">One sealed DefiLlama snapshot (as of ${esc(R.as_of)}): ${R.population_size} protocols at $5M of TVL or more.
     This board ranks the ${R.board_size} that record no token and are not a wrapped, staked or bridged product of one that trades —
-    the snapshot's ${R.watchlist_size}-strong watchlist included in full, and every clean protocol below its $50M floor as well.
-    Each row shows the arithmetic behind its implied value and carries its own farm plan.</p>
+    the snapshot's ${R.watchlist_size}-strong watchlist in full, and every clean protocol below its $50M floor.
+    Each row shows its value arithmetic and carries its own farm plan.</p>
     <div class="stats">
       <div class="stat"><b>${R.board_size}</b><span>ranked pre-token</span></div>
       <div class="stat"><b>${R.watchlist_size} / ${R.watchlist_size}</b><span>watchlist covered</span></div>
@@ -115,6 +122,7 @@ function renderBoard() {
         ${th('Age', 'age', 'num')}
         ${th('Cat. ×', 'mult', 'num')}
         ${th('Implied value', 'implied', 'num')}
+        <th class="num">Farm</th>
       </tr></thead>
       <tbody>${rows
         .map(
@@ -128,6 +136,7 @@ function renderBoard() {
         <td class="num">${fmtAge(r.age_days)}</td>
         <td class="num mult">${fmtMult(r.model.category_multiple)}</td>
         <td class="num implied">${fmtUsd(r.implied_value_usd)}</td>
+        <td class="num" title="Farm plan: ${fmtUsd(r.farm.ticket_usd)} ticket over ${r.farm.weeks} weeks, about ${r.farm.total_gas_usd < 1 ? `$${r.farm.total_gas_usd.toFixed(2)}` : fmtUsd(r.farm.total_gas_usd)} of gas in total">${fmtUsd(r.farm.ticket_usd)} · ${r.farm.weeks}w</td>
       </tr>`,
         )
         .join('')}</tbody>
@@ -178,13 +187,13 @@ function renderDetail(slug) {
     <div class="grid">
       <div class="card"><h3>Implied value</h3><div class="big">${fmtUsd(r.implied_value_usd)}</div><p>what a token launch could be worth, by the model below</p></div>
       <div class="card"><h3>TVL</h3><div class="big">${fmtUsd(r.tvl_usd)}</div><p>seven-day change <span class="${pctCls(r.change_7d)}">${fmtPct(r.change_7d)}</span></p></div>
-      <div class="card"><h3>Running with no token</h3><div class="big">${fmtAge(r.age_days)}</div><p>${r.listed_at ? `tracked by DefiLlama since ${esc(r.listed_at)}` : 'no start date in the record; the model uses its neutral maturity'}</p></div>
+      <div class="card"><h3>Running with no token</h3><div class="big">${fmtAge(r.age_days)}</div><p>${r.listed_at ? `tracked by DefiLlama since ${esc(r.listed_at)}` : 'no start date in the record; priced at the board’s median known age'}</p></div>
       <div class="card"><h3>Category multiple</h3><div class="big">${fmtMult(m.category_multiple)}</div><p>${medianLine}</p></div>
     </div>
     <section class="block"><h2>How this value is built</h2>
       <p class="eq">${fmtUsd(r.tvl_usd)} TVL <span class="op">×</span> ${fmtMult(m.category_multiple)} category <span class="op">×</span> ${fmtMult(m.growth_multiplier)} growth <span class="op">×</span> ${fmtMult(m.maturity_multiplier)} maturity <span class="op">=</span> <span class="res">${fmtUsd(r.implied_value_usd)}</span></p>
       <p>Growth: the seven-day TVL change used is ${m.growth_pct.toFixed(1)}% (clamped to ${R.constants.growth_floor}%…+${R.constants.growth_cap}%, an unreported change counts as 0), and each point of it moves value by 1/${R.constants.growth_divisor}.
-      Maturity: ${r.age_days === null ? `no start date is recorded, so the neutral ${R.constants.maturity_unknown} stands in` : `${r.age_days} days of running with no token, on a scale that saturates at ${R.constants.maturity_days} days`}.
+      Maturity: ${r.age_days === null ? `no start date is recorded, so it takes the multiplier at the board's median known age (${R.median_age_days} days)` : `${r.age_days} days of running with no token, on a scale that saturates at ${R.constants.maturity_days} days`}.
       The full model, with every category's multiple, is on the <a href="#/method">method page</a>.</p>
     </section>
     <section class="block"><h2>Farm plan</h2>
@@ -248,9 +257,13 @@ function renderMethod() {
       micro-cap comp cannot price a whole category. A category's raw figure is its median
       cap/TVL; with only a handful of comps per category, the median is shrunk toward the global median ${R.global_median_ratio.toFixed(3)}:
       <code>multiple = (n × category median + ${C.shrinkage_k} × global median) / (n + ${C.shrinkage_k})</code>, held inside
-      [${C.multiple_min}, ${C.multiple_max}]. A category with no comps takes the global median. Every row carries its own multiple and comp count.</li>
+      [${C.multiple_min}, ${C.multiple_max}]. A category with no comps takes the global median. Every row carries its own multiple and comp count.
+      Where the constants come from: the global median ${R.global_median_ratio.toFixed(3)} is the measured median cap/TVL of the ${R.comp_count} launched
+      protocols with a recorded market cap, CEX excluded — an exchange's token prices the exchange, not a launch — and each ratio is capped at
+      ${C.ratio_cap} before any median is taken. The shrinkage weight k = ${C.shrinkage_k} means a category's own median outweighs the global one
+      only once the category has more than ${C.shrinkage_k} comps; below that, the global median still anchors it.</li>
       <li><b>Growth multiplier.</b> <code>1 + clamp(change_7d, ${C.growth_floor}, +${C.growth_cap}) / ${C.growth_divisor}</code> — a hot week adds at most 40%, a collapsing one costs at most 20%. Unreported change counts as 0.</li>
-      <li><b>Maturity multiplier.</b> <code>${C.maturity_base} + ${C.maturity_span} × min(age, ${C.maturity_days} days) / ${C.maturity_days}</code> — the longer a protocol has run with no token, the more a launch is worth; five years saturates it. No recorded start date takes the neutral ${C.maturity_unknown}.</li>
+      <li><b>Maturity multiplier.</b> <code>${C.maturity_base} + ${C.maturity_span} × min(age, ${C.maturity_days} days) / ${C.maturity_days}</code> — the longer a protocol has run with no token, the more a launch is worth; five years saturates it. No recorded start date takes the multiplier at the median known age of the board's dated protocols (${R.median_age_days} days, ${R.maturity_unknown_multiplier.toFixed(2)}×): an unknown age is priced as typical, never as better than a dated young protocol.</li>
     </ul>
     <h2>3 · Category multiples, in full</h2>
     <table>
@@ -264,7 +277,10 @@ function renderMethod() {
     <h2>4 · Farm plans</h2>
     <p>Each plan is six steps built from the protocol's own record: its <b>category</b> writes the two working actions, its <b>first chain</b>
     sets the gas in every cost, its <b>TVL band</b> sets the ticket ($50 under $10M of TVL, $100 to $50M, $150 to $250M, $250 to $1B, $500 above),
-    and its <b>age</b> sets the calendar (6–10 weeks of visible history). The plan printed on a detail page is the plan in board.json, word for word.</p>
+    and its <b>age</b> sets the calendar (6–10 weeks of visible history). The week's TVL direction and the protocol's age band steer the
+    wording of the setup, the weekly rhythm, the hold and the watch, so no two bands read alike. Each plan states its total gas and that
+    total as a share of its ticket, and flags any plan whose per-action gas runs to a tenth or more of the ticket. In every step, hands-on
+    work and elapsed time are stated apart. The plan printed on a detail page is the plan in board.json, word for word.</p>
     <table>
       <thead><tr><th>Gas tier</th><th class="num">Per action</th><th>Chains</th></tr></thead>
       <tbody>${R.gas_tiers.map((t) => `<tr><td>${esc(t.label)}</td><td class="num">$${t.usd.toFixed(2)}</td><td class="cat">${esc(t.chains.join(', '))}</td></tr>`).join('')}</tbody>
