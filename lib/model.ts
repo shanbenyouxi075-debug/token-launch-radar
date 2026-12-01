@@ -5,28 +5,27 @@
 // always on the board. The same screen the house draws at its $50M floor is drawn here at no floor,
 // so the board carries the whole clean pre-token population of the snapshot (198 protocols here).
 //
-// Implied value is built only from the snapshot's own figures:
+// Implied value is fitted, not asserted. The model is a regression on the snapshot's own
+// launched protocols (the comps: a recorded positive market cap, TVL > 0, CEX set aside),
+// built and validated in lib/fit.ts:
 //
-//   implied = TVL x category multiple x growth multiplier x maturity multiplier
+//   ln(implied / TVL) = size line (intercept + slope x ln TVL) + the terms validation kept
 //
-// - category multiple: what the market already pays for a token, per dollar of TVL, in this
-//   protocol's own category. Comps are the snapshot's launched protocols (a recorded market cap,
-//   CEX excluded: an exchange's token prices the exchange, not a launch). Each comp's ratio is
-//   capped at 3.0 before any median is taken, so one micro-cap comp cannot price a whole
-//   category. The multiple is the category's median market-cap/TVL ratio, shrunk toward the
-//   global median by the comp count:
-//   multiple = (n x category median + 6 x global median) / (n + 6), held inside [0.03, 2.50].
-//   A category with no comps takes the global median.
-// - growth multiplier: 1 + clamp(change_7d, -50, +100) / 250, so +10% of seven-day TVL growth
-//   adds 4% of value and a halving week costs 20%. An unreported change counts as 0.
-// - maturity multiplier: 0.72 + 0.28 x min(age_days, 1825) / 1825 — five years of running with
-//   no token saturates it. A protocol with no recorded start date takes the multiplier at the
-//   median age of the board's dated protocols: unknown is priced as typical, never as better
-//   than a young protocol whose date is known.
+// Terms were offered one at a time — a category level, a seven-day growth slope, an age slope,
+// and a meaningless number hashed from the slug — and a term stayed only if it shrank the
+// typical miss under both leave-one-out and walk-forward validation by more than the bar the
+// meaningless terms set (the 90th percentile of 24 hash variants' gains). On this snapshot the
+// size line and the category level cleared the bar; growth, age and the meaningless term did
+// not, and the table that shows it ships with the entry. Each row also carries a P25–P75 band
+// from the adopted model's leave-one-out residuals. The previous hand-set formula is kept
+// below (impliedValue, categoryRates) only so the validation table can score it on the same
+// folds as a comparison row.
 //
 // No protocol's name is ever special-cased: one function scores every row, and every row carries
 // its own arithmetic so a reader can check it. The program never reads the clock or a random
 // source; ages are counted from the snapshot's own as_of date, so two runs write the same bytes.
+
+import { FIT, predictLn, validateAndFit, type FitResult } from './fit.ts';
 
 /** One protocol of the sealed snapshot: exactly the ten fields the input carries. */
 export interface Protocol {
@@ -51,9 +50,9 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's stated constants. The dashboard's method view prints these same numbers. */
+/** The model's stated constants. The fitted model's constants live in lib/fit.ts (FIT). */
 export const MODEL = {
-  version: 'launch-radar-3',
+  version: 'launch-radar-4',
   shrinkage_k: 6,
   ratio_cap: 3,
   multiple_min: 0.03,
@@ -179,8 +178,53 @@ function rateFor(rates: Map<string, CategoryRate>, globalMedian: number, categor
 
 // ------------------------------------------------------------------ value
 
-/** The full arithmetic of one protocol's implied value, kept so the row can show its own work. */
+/**
+ * The full arithmetic of one protocol's implied value under the fitted model, kept so the row
+ * can show its own work: the size line at this TVL, the category level in ln units, the total
+ * predicted ln ratio, and the P25–P75 band from the model's leave-one-out residuals.
+ */
 export interface ValueBreakdown {
+  category: string;
+  category_comps: number;
+  category_level_ln: number;
+  size_line_ln: number;
+  size_slope: number;
+  log_ratio: number;
+  predicted_ratio: number;
+  implied_value_usd: number;
+  implied_p25_usd: number;
+  implied_p75_usd: number;
+  age_days: number | null;
+}
+
+/** Score one protocol with the fitted model. The same function scores every row. */
+export function fittedValue(p: Protocol, asOf: string, result: FitResult): ValueBreakdown {
+  const level = result.fit.categoryLevels.get(p.category ?? 'Uncategorised');
+  const ln = predictLn(result.fit, p, asOf);
+  const ratio = Math.exp(ln);
+  const implied = Math.max(1, Math.round(p.tvl_usd * ratio));
+  return {
+    category: p.category ?? 'Uncategorised',
+    category_comps: level?.comps ?? 0,
+    category_level_ln: round4(level?.level ?? 0),
+    size_line_ln: round4(result.fit.sizeIntercept + result.fit.sizeSlope * Math.log(p.tvl_usd)),
+    size_slope: round4(result.fit.sizeSlope),
+    log_ratio: round4(ln),
+    predicted_ratio: round4(ratio),
+    implied_value_usd: implied,
+    implied_p25_usd: Math.max(1, Math.round(p.tvl_usd * Math.exp(ln + result.residualQ1))),
+    implied_p75_usd: Math.max(1, Math.round(p.tvl_usd * Math.exp(ln + result.residualQ3))),
+    age_days: ageDays(asOf, p.listed_at),
+  };
+}
+
+/** The maturity multiplier at a given age in days; five years of no-token running saturates it. */
+export function maturityForAge(age: number): number {
+  return MODEL.maturity_base + (Math.min(age, MODEL.maturity_days) / MODEL.maturity_days) * MODEL.maturity_span;
+}
+
+/** The launch-radar-3 breakdown, kept only so the validation table can score the old formula. */
+export interface LegacyBreakdown {
   category: string;
   category_comps: number;
   category_median_ratio: number | null;
@@ -192,19 +236,14 @@ export interface ValueBreakdown {
   implied_value_usd: number;
 }
 
-/** The maturity multiplier at a given age in days; five years of no-token running saturates it. */
-export function maturityForAge(age: number): number {
-  return MODEL.maturity_base + (Math.min(age, MODEL.maturity_days) / MODEL.maturity_days) * MODEL.maturity_span;
-}
-
-/** Score one protocol. The same function scores every row; nothing is keyed on a name. */
+/** The previous model (launch-radar-3), kept as the validation table's comparison row. */
 export function impliedValue(
   p: Protocol,
   asOf: string,
   rates: Map<string, CategoryRate>,
   globalMedian: number,
   unknownMaturity: number,
-): ValueBreakdown {
+): LegacyBreakdown {
   const rate = rateFor(rates, globalMedian, p.category);
   const rawGrowth = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0;
   const growthPct = Math.min(MODEL.growth_cap, Math.max(MODEL.growth_floor, rawGrowth));
@@ -440,6 +479,8 @@ export interface BoardRow {
   on_watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
+  implied_p25_usd: number;
+  implied_p75_usd: number;
   model: ValueBreakdown;
   farm_steps: string[];
   farm: { ticket_usd: number; weeks: number; total_gas_usd: number };
@@ -458,22 +499,37 @@ export interface LiveRow {
   symbol: string | null;
 }
 
+/** One category's fitted level, for the dashboard's method view. */
+export interface FitCategory {
+  category: string;
+  comps: number;
+  median_residual_ln: number;
+  level_ln: number;
+}
+
 /** Everything the dashboard renders, written to data.js by main.ts. */
 export interface RadarData {
   as_of: string;
   source: string;
   floor_usd: number;
   model_version: string;
-  constants: typeof MODEL;
+  constants: typeof FIT;
   watchlist_size: number;
   board_size: number;
   population_size: number;
   live_size: number;
   comp_count: number;
+  dated_comp_count: number;
   global_median_ratio: number;
-  median_age_days: number;
-  maturity_unknown_multiplier: number;
-  categories: CategoryRate[];
+  fit: {
+    size_intercept: number;
+    size_slope: number;
+    adopted_terms: string[];
+    residual_q1_ln: number;
+    residual_q3_ln: number;
+    categories: FitCategory[];
+  };
+  validation: FitResult['validation'];
   gas_tiers: { label: string; usd: number; chains: string[] }[];
   rows: BoardRow[];
   live: LiveRow[];
@@ -481,7 +537,7 @@ export interface RadarData {
 
 /** Build the board and the dashboard's data from one snapshot. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { rates, globalMedian, compCount } = categoryRates(snapshot);
+  const result = validateAndFit(snapshot);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, Protocol>();
   for (const p of snapshot.protocols) if (isCleanPreToken(p)) chosen.set(p.slug, p);
@@ -491,15 +547,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     if (p !== undefined) chosen.set(slug, p);
   }
   const watch = new Set(snapshot.watchlist);
-  // A protocol with no recorded start date is priced at the board's median known age:
-  // unknown counts as typical, never as better than a dated young protocol.
-  const knownAges = [...chosen.values()]
-    .map((p) => ageDays(snapshot.as_of, p.listed_at))
-    .filter((a): a is number => a !== null)
-    .sort((a, b) => a - b);
-  const medianAge = knownAges.length > 0 ? median(knownAges) : 0;
-  const unknownMaturity = round4(maturityForAge(medianAge));
-  const scored = [...chosen.values()].map((p) => ({ p, v: impliedValue(p, snapshot.as_of, rates, globalMedian, unknownMaturity) }));
+  const scored = [...chosen.values()].map((p) => ({ p, v: fittedValue(p, snapshot.as_of, result) }));
   scored.sort((a, b) => b.v.implied_value_usd - a.v.implied_value_usd || b.p.tvl_usd - a.p.tvl_usd || bySlugAsc(a.p, b.p));
   const board: BoardRow[] = scored.map((s, i) => {
     const plan = farmPlan(s.p, s.v.age_days);
@@ -519,6 +567,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       on_watchlist: watch.has(s.p.slug),
       age_days: s.v.age_days,
       implied_value_usd: s.v.implied_value_usd,
+      implied_p25_usd: s.v.implied_p25_usd,
+      implied_p75_usd: s.v.implied_p75_usd,
       model: s.v,
       farm_steps: plan.steps,
       farm: { ticket_usd: plan.ticket_usd, weeks: plan.weeks, total_gas_usd: plan.total_gas_usd },
@@ -538,22 +588,35 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       change_7d: p.change_7d,
       symbol: p.symbol,
     }));
-  const categories = [...rates.values()].sort((a, b) => b.comps - a.comps || (a.category < b.category ? -1 : 1));
+  const fitCategories: FitCategory[] = [...result.fit.categoryLevels.entries()]
+    .map(([category, v]) => ({ category, comps: v.comps, median_residual_ln: round4(v.medianResidual), level_ln: round4(v.level) }))
+    .sort((a, b) => b.comps - a.comps || (a.category < b.category ? -1 : 1));
+  const adoptedTerms = ['ln TVL'];
+  if (result.adopted.category) adoptedTerms.push('category level');
+  if (result.adopted.growth) adoptedTerms.push('seven-day growth');
+  if (result.adopted.age) adoptedTerms.push('age since listing');
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL.version,
-    constants: MODEL,
+    constants: FIT,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     population_size: snapshot.protocols.length,
     live_size: live.length,
-    comp_count: compCount,
-    global_median_ratio: round4(globalMedian),
-    median_age_days: medianAge,
-    maturity_unknown_multiplier: unknownMaturity,
-    categories,
+    comp_count: result.comps,
+    dated_comp_count: result.datedComps,
+    global_median_ratio: result.medianRatio,
+    fit: {
+      size_intercept: round4(result.fit.sizeIntercept),
+      size_slope: round4(result.fit.sizeSlope),
+      adopted_terms: adoptedTerms,
+      residual_q1_ln: result.residualQ1,
+      residual_q3_ln: result.residualQ3,
+      categories: fitCategories,
+    },
+    validation: result.validation,
     gas_tiers: [...GAS_TIERS.map((t) => ({ label: t.label, usd: t.usd, chains: t.chains })), { label: GAS_DEFAULT.label, usd: GAS_DEFAULT.usd, chains: ['every other chain'] }],
     rows: board,
     live,

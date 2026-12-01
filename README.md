@@ -12,21 +12,31 @@ the model's arithmetic in full.
 The model, in one line:
 
 ```
-implied = TVL × category multiple × growth multiplier × maturity multiplier
+ln(implied / TVL) = size line (intercept + slope × ln TVL) + category level
 ```
 
-- **Category multiple** — the median market-cap/TVL of the snapshot's launched protocols in the
-  same category (CEX aside; each comp ratio capped at 3.0 so one micro-cap cannot price a whole
-  category), shrunk toward the global median by comp count:
-  `(n × category median + 6 × global median) / (n + 6)`, held inside [0.03, 2.50]. A category with
-  no comps takes the global median.
-- **Growth multiplier** — `1 + clamp(change_7d, −50, +100) / 250`.
-- **Maturity multiplier** — `0.72 + 0.28 × min(age_days, 1825) / 1825`, age counted from the
-  snapshot's own `as_of` date; a protocol with no recorded start date takes the multiplier at
-  the median known age of the board's dated protocols, so an unknown age is priced as typical,
-  never as better than a dated young protocol.
+The value model is **fitted** to the snapshot's own launched protocols — the comps: a recorded
+positive market cap, TVL > 0, CEX set aside (119 protocols) — with `ln(market cap / TVL)` as the
+target. Terms were offered one at a time and kept only if they earned their place under two
+validations (leave-one-out, and walk-forward from the older half of the dated comps to the newer
+half): a term stays only if its leave-one-out typical-miss gain beats the 90th percentile of the
+gains of 48 meaningless terms (numbers hashed from the slug, refitted the same way) and its miss
+also shrinks walk-forward. On this snapshot:
 
-Every board row carries its own breakdown, so any figure on the page can be checked by hand.
+- **Size line** — kept. The market pays a smaller multiple per TVL dollar as TVL grows:
+  intercept 7.7881, slope −0.5279 (a typical miss of ×3.36 leave-one-out, against ×4.94 for
+  giving every protocol the same median ratio).
+- **Category level** — kept. The median size-residual of the protocol's own category, shrunk
+  toward 0 by comp count (`n / (n + 6)`); categories with fewer than 3 comps get no level.
+- **Seven-day growth, age since listing, and the meaningless term** — measured, and rejected:
+  growth widened the miss under both validations; age and the meaningless term gained less
+  (+3.0% and +2.6% leave-one-out) than the bar the meaningless terms set (+3.3%). The full
+  table, including the previous hand-set formula scored on the same folds (×5.47 — worse than
+  the constant model), ships in `data.js` and on the method page.
+
+Every board row carries its own breakdown and a P25–P75 band from the model's leave-one-out
+residuals (×0.31 to ×3.46), so any figure on the page can be checked by hand — and the width of
+the band is part of the answer, not a footnote.
 
 ## Run it
 
@@ -44,7 +54,8 @@ two runs over the same snapshot write identical bytes.
 ## Layout
 
 - `main.ts` — the entry program: snapshot in, outputs out.
-- `lib/model.ts` — the screen, the comps, the value model, the farm plans, the gate self-check.
+- `lib/model.ts` — the screen, the board, the farm plans, the gate self-check.
+- `lib/fit.ts` — the fitted value model: the term ladder, both validations, the meaningless-term bar.
 - `dashboard/` — the static page (board, per-protocol detail, launched set, method). It renders
   from `data.js` beside it with no network, and its farm plans are board.json's, word for word.
 - `vendor/makefun-board.ts` — make.fun's dossier library, vendored as the bounty requires.
