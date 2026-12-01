@@ -34,8 +34,10 @@
 // byte. The full table — kept terms, dropped terms, the bar at each step — ships in data.js.
 
 import { ageDays, categoryRates, impliedValue, maturityForAge, type Protocol, type Snapshot } from './model.ts';
+import { RadarModel, type FittedModel, type TermSet } from './shared.ts';
 
-/** The fitted model's stated constants. */
+/** The fitted model's stated constants. dashboard/model.js carries the same numbers as
+ * literals; lib/model.ts asserts the two agree before anything is scored. */
 export const FIT = {
   category_min_comps: 3,
   category_shrinkage_k: 6,
@@ -52,9 +54,7 @@ const bySlugAsc = (a: Protocol, b: Protocol): number => (a.slug < b.slug ? -1 : 
 
 /** The comp set of the fitted model: a recorded positive market cap, TVL above zero, no CEX. */
 export function fitComps(snapshot: Snapshot): Protocol[] {
-  return snapshot.protocols
-    .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
-    .sort(bySlugAsc);
+  return RadarModel.fitComps(snapshot.protocols);
 }
 
 /** The old model's comp set: a recorded market cap, zero included. Kept for the comparison row. */
@@ -77,32 +77,6 @@ function quantile(sorted: number[], q: number): number {
   const lo = Math.floor(pos);
   const frac = pos - lo;
   return sorted[lo]! + frac * (sorted[Math.min(lo + 1, sorted.length - 1)]! - sorted[lo]!);
-}
-
-/** Least squares y = a + b x, closed form. */
-function ols(xs: number[], ys: number[]): { a: number; b: number } {
-  const n = xs.length;
-  const mx = xs.reduce((s, v) => s + v, 0) / n;
-  const my = ys.reduce((s, v) => s + v, 0) / n;
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < n; i++) {
-    num += (xs[i]! - mx) * (ys[i]! - my);
-    den += (xs[i]! - mx) * (xs[i]! - mx);
-  }
-  const b = den === 0 ? 0 : num / den;
-  return { a: my - b * mx, b };
-}
-
-/** Least squares through the origin: the slope of one added term on the residuals before it. */
-function olsOrigin(xs: number[], ys: number[]): number {
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < xs.length; i++) {
-    num += xs[i]! * ys[i]!;
-    den += xs[i]! * xs[i]!;
-  }
-  return den === 0 ? 0 : num / den;
 }
 
 /** Spearman rank correlation with averaged ties; null when either side never varies. */
@@ -137,124 +111,13 @@ function spearman(xs: number[], ys: number[]): number | null {
   return dx === 0 || dy === 0 ? null : num / Math.sqrt(dx * dy);
 }
 
-/** FNV-1a over a text: a deterministic number in [0, 1) that means nothing. */
-function hashUnit(text: string, seed: number): number {
-  let h = seed === 0 ? 2166136261 : (2166136261 ^ Math.imul(seed, 2654435761)) | 0;
-  const s = seed === 0 ? text : `${text}#${seed}`;
-  for (let i = 0; i < s.length; i++) {
-    h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  }
-  return (h >>> 0) / 4294967296;
-}
-
-/** The meaningless term: a number hashed from the slug (variant 0), or a salted variant. */
-const noiseValue = (p: Protocol, seed: number): number => hashUnit(p.slug, seed);
-
 const lnRatio = (p: Protocol): number => Math.log(p.mcap_usd! / p.tvl_usd);
-const clampGrowth = (p: Protocol): number => Math.min(FIT.growth_clamp_high, Math.max(FIT.growth_clamp_low, p.change_7d ?? 0));
-const ageShare = (age: number): number => Math.min(age, FIT.age_cap_days) / FIT.age_cap_days;
 
 // ------------------------------------------------------------------ one fitted model
 
-/** Which optional terms a candidate model carries, beyond the size line it always has. */
-export interface TermSet {
-  category: boolean;
-  growth: boolean;
-  age: boolean;
-  noiseSeed: number | null;
-}
-
-/** A model fitted on a set of comps: everything its prediction needs, nothing else. */
-export interface FittedModel {
-  constantOnly: boolean;
-  terms: TermSet;
-  constantMedian: number;
-  sizeIntercept: number;
-  sizeSlope: number;
-  categoryLevels: Map<string, { comps: number; medianResidual: number; level: number }>;
-  growthCoef: number;
-  ageCoef: number;
-  medianAgeShare: number;
-  noiseCoef: number;
-}
-
-/** Fit one candidate on the given comps. Terms fit in order, each on the residuals before it. */
-export function fitCandidate(rows: Protocol[], asOf: string, terms: TermSet): FittedModel {
-  const ys = rows.map(lnRatio);
-  const constantMedian = median([...ys].sort((a, b) => a - b));
-  const { a, b } = ols(
-    rows.map((p) => Math.log(p.tvl_usd)),
-    ys,
-  );
-  const sizePred = (p: Protocol): number => a + b * Math.log(p.tvl_usd);
-  const categoryLevels = new Map<string, { comps: number; medianResidual: number; level: number }>();
-  if (terms.category) {
-    const groups = new Map<string, number[]>();
-    for (const p of rows) {
-      const key = p.category ?? 'Uncategorised';
-      const arr = groups.get(key);
-      const residual = lnRatio(p) - sizePred(p);
-      if (arr === undefined) groups.set(key, [residual]);
-      else arr.push(residual);
-    }
-    for (const [category, residuals] of groups) {
-      const med = median([...residuals].sort((x, y) => x - y));
-      const level =
-        residuals.length >= FIT.category_min_comps ? (residuals.length * med) / (residuals.length + FIT.category_shrinkage_k) : 0;
-      categoryLevels.set(category, { comps: residuals.length, medianResidual: med, level });
-    }
-  }
-  const levelOf = (p: Protocol): number => categoryLevels.get(p.category ?? 'Uncategorised')?.level ?? 0;
-  const midPred = (p: Protocol): number => sizePred(p) + levelOf(p);
-  let growthCoef = 0;
-  if (terms.growth) {
-    growthCoef = olsOrigin(
-      rows.map(clampGrowth),
-      rows.map((p) => lnRatio(p) - midPred(p)),
-    );
-  }
-  const grownPred = (p: Protocol): number => midPred(p) + growthCoef * clampGrowth(p);
-  let ageCoef = 0;
-  let medianAgeShare = 0;
-  if (terms.age) {
-    const dated = rows.filter((p) => ageDays(asOf, p.listed_at) !== null);
-    const ages = dated.map((p) => ageDays(asOf, p.listed_at)!).sort((x, y) => x - y);
-    medianAgeShare = ages.length > 0 ? ageShare(median(ages)) : 0;
-    if (dated.length > 0) {
-      ageCoef = olsOrigin(
-        dated.map((p) => ageShare(ageDays(asOf, p.listed_at)!)),
-        dated.map((p) => lnRatio(p) - grownPred(p)),
-      );
-    }
-  }
-  const agedPred = (p: Protocol): number => {
-    const age = ageDays(asOf, p.listed_at);
-    return grownPred(p) + ageCoef * (age === null ? medianAgeShare : ageShare(age));
-  };
-  let noiseCoef = 0;
-  if (terms.noiseSeed !== null) {
-    const seed = terms.noiseSeed;
-    noiseCoef = olsOrigin(
-      rows.map((p) => noiseValue(p, seed)),
-      rows.map((p) => lnRatio(p) - agedPred(p)),
-    );
-  }
-  return { constantOnly: false, terms, constantMedian, sizeIntercept: a, sizeSlope: b, categoryLevels, growthCoef, ageCoef, medianAgeShare, noiseCoef };
-}
-
-/** One protocol's predicted ln(market cap / TVL) under a fitted model. */
-export function predictLn(fit: FittedModel, p: Protocol, asOf: string): number {
-  if (fit.constantOnly) return fit.constantMedian;
-  let v = fit.sizeIntercept + fit.sizeSlope * Math.log(p.tvl_usd);
-  if (fit.terms.category) v += fit.categoryLevels.get(p.category ?? 'Uncategorised')?.level ?? 0;
-  if (fit.terms.growth) v += fit.growthCoef * clampGrowth(p);
-  if (fit.terms.age) {
-    const age = ageDays(asOf, p.listed_at);
-    v += fit.ageCoef * (age === null ? fit.medianAgeShare : ageShare(age));
-  }
-  if (fit.terms.noiseSeed !== null) v += fit.noiseCoef * noiseValue(p, fit.terms.noiseSeed);
-  return v;
-}
+/* The fitting itself — fitCandidate, predictLn, the meaningless term — lives in
+   dashboard/model.js, shared with the page, and reaches this module through lib/shared.ts
+   as RadarModel. What stays here is the ladder that chooses among candidates. */
 
 // ------------------------------------------------------------------ validation machinery
 
@@ -313,7 +176,7 @@ function evalWf(test: Protocol[], train: Protocol[], predict: Predictor): Valida
 const candidatePredictor =
   (asOf: string, terms: TermSet): Predictor =>
   (train, target) =>
-    predictLn(fitCandidate(train, asOf, terms), target, asOf);
+    RadarModel.predictLn(RadarModel.fitCandidate(train, asOf, terms), target, asOf);
 
 const constantPredictor: Predictor = (train) => median(train.map(lnRatio).sort((a, b) => a - b));
 
@@ -322,11 +185,11 @@ const constantNoisePredictor =
   (seed: number): Predictor =>
   (train, target) => {
     const med = median(train.map(lnRatio).sort((a, b) => a - b));
-    const coef = olsOrigin(
-      train.map((p) => noiseValue(p, seed)),
+    const coef = RadarModel.olsOrigin(
+      train.map((p) => RadarModel.noiseValue(p, seed)),
       train.map((p) => lnRatio(p) - med),
     );
-    return med + coef * noiseValue(target, seed);
+    return med + coef * RadarModel.noiseValue(target, seed);
   };
 
 /**
@@ -486,7 +349,7 @@ export function validateAndFit(snapshot: Snapshot): FitResult {
   let base = sizeVals;
   if (!sizeKept) {
     // Not expected on a real snapshot: fall back to the constant model and stop the ladder.
-    const fit = fitCandidate(rows, asOf, adopted);
+    const fit = RadarModel.fitCandidate(rows, asOf, adopted);
     return finishWithConstant(snapshot, rows, dated, out, fit);
   }
 
@@ -531,12 +394,12 @@ export function validateAndFit(snapshot: Snapshot): FitResult {
     }
   }
 
-  const fit = fitCandidate(rows, asOf, adopted);
+  const fit = RadarModel.fitCandidate(rows, asOf, adopted);
   // The adopted model's leave-one-out residuals set the band each board row carries.
   const residuals: number[] = [];
   for (const target of rows) {
     const train = rows.filter((p) => p.slug !== target.slug);
-    residuals.push(lnRatio(target) - predictLn(fitCandidate(train, asOf, adopted), target, asOf));
+    residuals.push(lnRatio(target) - RadarModel.predictLn(RadarModel.fitCandidate(train, asOf, adopted), target, asOf));
   }
   residuals.sort((a, b) => a - b);
   return {

@@ -38,6 +38,20 @@ Every board row carries its own breakdown and a P25–P75 band from the model's 
 residuals (×0.31 to ×3.46), so any figure on the page can be checked by hand — and the width of
 the band is part of the answer, not a footnote.
 
+The model lives in **one file, `dashboard/model.js`**: the program loads and runs it to score
+the board, and the dashboard page loads the same file and re-runs it in the browser, reporting
+how many of the board's values its recomputation reproduces (on this snapshot: all of them).
+The whole snapshot is accounted for on the board — 198 ranked, 144 screened out, 144 with a
+market cap recorded (16 of them at $0 or less, never used as comps), 272 with a token recorded
+but no market cap.
+
+Farm plans are costed against the model's own values: each plan totals its gas (at counted
+transactions — an approve plus the action is 2, a move is 2, a call on a set allowance is 1)
+and its idle-capital charge, sets them against the ticket's pro-rata share of the implied
+value, and prints the break-even share. A plan that cannot pay for itself is first moved to
+the cheapest chain in the protocol's own list, then to a slower rhythm, then marked **skip**
+with the numbers that would change the verdict. On this snapshot: 172 farm, 26 skip.
+
 ## Run it
 
 Node 22, standard library only, no network:
@@ -54,8 +68,12 @@ two runs over the same snapshot write identical bytes.
 ## Layout
 
 - `main.ts` — the entry program: snapshot in, outputs out.
-- `lib/model.ts` — the screen, the board, the farm plans, the gate self-check.
-- `lib/fit.ts` — the fitted value model: the term ladder, both validations, the meaningless-term bar.
+- `dashboard/model.js` — the model itself: the screen, the fit, the farm plans. One plain
+  script, run by the program and by the page alike.
+- `lib/shared.ts` — loads `dashboard/model.js` for the program.
+- `lib/model.ts` — the board builder, the snapshot accounting, the gate self-check, and the
+  previous hand-set model kept only as the validation table's comparison row.
+- `lib/fit.ts` — the term ladder: both validations, the meaningless-term bar, the adopted fit.
 - `dashboard/` — the static page (board, per-protocol detail, launched set, method). It renders
   from `data.js` beside it with no network, and its farm plans are board.json's, word for word.
 - `vendor/makefun-board.ts` — make.fun's dossier library, vendored as the bounty requires.
